@@ -1,0 +1,106 @@
+name: Lab 17 - Safe OTA firmware release
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  test:
+    name: Five OTA security tests
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout project
+        uses: actions/checkout@v4
+      - name: Run OTA client unit tests
+        run: |
+          python3 -m unittest discover -s tests -v
+          echo "OTA UNIT TESTS PASS: five checks"
+
+  build:
+    name: Cross-compile ARM and prepare OTA package
+    runs-on: ubuntu-24.04
+    needs: test
+    steps:
+      - name: Checkout project
+        uses: actions/checkout@v4
+      - name: Install ARM GCC toolchain
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends gcc-arm-none-eabi binutils-arm-none-eabi make file
+          arm-none-eabi-gcc --version | head -1
+      - name: Build firmware for STM32F103C8
+        run: |
+          make clean && make all
+          arm-none-eabi-readelf -h build/firmware.elf | grep -E "Machine:|Entry point"
+          file build/firmware.bin
+          echo "ARM CROSS-COMPILATION PASS"
+      - name: Create version, SHA256 and manifest
+        env:
+          OTA_VERSION: v0.1.${{ github.run_number }}
+        run: |
+          python3 scripts/prepare_release.py
+          cd dist
+          sha256sum --check SHA256SUMS
+          echo "OTA PACKAGE CHECK PASS"
+      - name: Simulate safe OTA installation
+        run: |
+          python3 scripts/ota_device.py --manifest dist/manifest.json --firmware dist/firmware.bin --current v0.0.0 --destination /tmp/stm32-firmware.bin
+          cmp dist/firmware.bin /tmp/stm32-firmware.bin
+          echo "OTA SIMULATION PASS: firmware installed atomically"
+      - name: Save prepared release artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ota-stm32-package
+          path: |
+            dist/firmware.bin
+            dist/manifest.json
+            dist/SHA256SUMS
+          retention-days: 7
+
+  release:
+    name: Publish OTA to GitHub Releases and verify
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-24.04
+    needs: build
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+      - name: Download OTA package
+        uses: actions/download-artifact@v4
+        with:
+          name: ota-stm32-package
+          path: dist
+      - name: Publish versioned OTA release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          OTA_VERSION: v0.1.${{ github.run_number }}
+        run: |
+          gh release create "$OTA_VERSION" dist/firmware.bin dist/manifest.json dist/SHA256SUMS --target "$GITHUB_SHA" --title "STM32 OTA $OTA_VERSION" --notes "Lab 17 OTA update: ARM firmware, SHA256 manifest and simulator verification. SHA256 is not a digital signature."
+          echo "GITHUB RELEASE PUBLISHED: $OTA_VERSION"
+          gh release view "$OTA_VERSION" --json url,assets --jq '{url:.url,files:[.assets[].name]}'
+      - name: Download package from GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          OTA_VERSION: v0.1.${{ github.run_number }}
+        run: |
+          mkdir -p downloaded
+          gh release download "$OTA_VERSION" --dir downloaded --pattern firmware.bin --pattern manifest.json --pattern SHA256SUMS
+          cd downloaded
+          sha256sum --check SHA256SUMS
+          echo "RELEASE DOWNLOAD AND SHA256 PASS"
+      - name: Verify installed release and reject downgrade
+        run: |
+          python3 scripts/ota_device.py --manifest downloaded/manifest.json --firmware downloaded/firmware.bin --current v0.0.0 --destination /tmp/ota-from-release.bin
+          cmp downloaded/firmware.bin /tmp/ota-from-release.bin
+          if python3 scripts/ota_device.py --manifest downloaded/manifest.json --firmware downloaded/firmware.bin --current v999.0.0; then
+            echo "ERROR: downgrade should have been rejected"
+            exit 1
+          fi
+          echo "DOWNGRADE PROTECTION PASS: rejected older firmware"
+          echo "OTA RELEASE VERIFICATION PASS"
