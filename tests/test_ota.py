@@ -16,7 +16,7 @@ class OTATests(unittest.TestCase):
             self.assertEqual(dest.read_bytes(), DATA)
     def test_tampered_firmware_rejected(self):
         with self.assertRaisesRegex(ValueError, "SHA256"):
-            validate(MANIFEST, DATA + b"bad", "v1.1.0") if False else validate(MANIFEST, b"wrong-data-shape-not-same", "v1.1.0")
+            validate(MANIFEST, b"X" + DATA[1:], "v1.1.0")
     def test_equal_or_old_version_rejected(self):
         with self.assertRaisesRegex(ValueError, "Rollback"):
             validate(MANIFEST, DATA, "v1.2.0")
